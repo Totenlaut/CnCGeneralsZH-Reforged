@@ -1341,6 +1341,14 @@ void DirectStrikeDirector::onOrder( Player *player, Int kind, const Int *args, I
 		case DIRECTSTRIKE_ORDER_REVEAL:
 			done = reveal( player, args, argCount );
 			break;
+		case DIRECTSTRIKE_ORDER_BOARD:
+			if( argCount >= 5 )
+				done = board( player, args, argCount );
+			break;
+		case DIRECTSTRIKE_ORDER_UNLOAD:
+			if( argCount >= 6 )
+				done = unload( player, args, argCount );
+			break;
 		default:
 			DEBUG_LOG(( "DIRECTSTRIKE ORDER: frame %u player %d kind %d with %d arguments is no order\n",
 									now, player->getPlayerIndex(), kind, argCount ));
@@ -1916,6 +1924,137 @@ Bool DirectStrikeDirector::garrison( Player *player, const Int *args, Int argCou
 	DEBUG_LOG(( "DIRECTSTRIKE GARRISON: frame %u '%s' carries %d passengers, %d of %d places taken\n", TheGameLogic->getFrame(),
 							host->getTemplate()->getName().str(), (Int)m_plotUnits[ index ].passengers.size(), (Int)contain->getContainCount(),
 							contain->getContainMax() ));
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (host grid, host column, host row, infantry column, infantry row): move a placed infantryman into
+	  a firing-seat transport without buying another one.  Its price and rank move with it. */
+Bool DirectStrikeDirector::board( Player *player, const Int *args, Int argCount )
+{
+	const Int hostIndex = argCount >= 5 && args[ 0 ] >= 0 && args[ 0 ] < DIRECTSTRIKE_GRIDS
+		? plotUnitAt( player, args[ 0 ], args[ 1 ], args[ 2 ] ) : -1;
+	const Int manIndex = argCount >= 5 ? plotUnitAt( player, DIRECTSTRIKE_GRID_GROUND, args[ 3 ], args[ 4 ] ) : -1;
+	Object *host = hostIndex >= 0 ? TheGameLogic->findObjectByID( m_plotUnits[ hostIndex ].id ) : NULL;
+	Object *man = manIndex >= 0 ? TheGameLogic->findObjectByID( m_plotUnits[ manIndex ].id ) : NULL;
+	ContainModuleInterface *contain = host != NULL ? host->getContain() : NULL;
+	const char *refused = NULL;
+	if( host == NULL || man == NULL || hostIndex == manIndex )
+		refused = "no transport or infantry there";
+	else if( !man->isKindOf( KINDOF_INFANTRY ) || DirectStrike_isHero( player, man->getTemplate() ) )
+		refused = "only a placed infantryman rides";
+	else if( !m_plotUnits[ manIndex ].upgrades.empty() || !m_plotUnits[ manIndex ].passengers.empty() )
+		refused = "the infantryman carries upgrades or passengers";
+	else if( contain == NULL )
+		refused = "it carries nobody";
+	else if( !contain->isValidContainerFor( man, TRUE ) )
+		refused = "no room for him in it";
+	else if( !contain->isPassengerAllowedToFire( man->getID() ) )
+		refused = "its passengers cannot fire out";
+
+	if( refused == NULL )
+	{
+		contain->addToContain( man );
+		Object *inside = man->getContainedBy();
+		if( inside == NULL || inside->getContain() == NULL || !inside->getContain()->isPassengerAllowedToFire( man->getID() ) )
+		{
+			refused = "its passengers cannot fire out";
+			if( inside != NULL && inside->getContain() != NULL )
+				inside->getContain()->removeFromContain( man );
+			const PlotUnit &source = m_plotUnits[ manIndex ];
+			TheAI->pathfinder()->removeObjectFromPathfindMap( man );
+			const Coord3D pos = slotCentre( source.team, source.seat, source.grid, source.col, source.row, source.size );
+			man->setPosition( &pos );
+			TheAI->pathfinder()->addObjectToPathfindMap( man );
+			holdOnPlot( man );
+		}
+	}
+
+	if( refused != NULL )
+	{
+		DEBUG_LOG(( "DIRECTSTRIKE BOARD: frame %u player %d refused: %s\n", TheGameLogic->getFrame(),
+							player ? (Int)player->getPlayerIndex() : -1, refused ));
+		return FALSE;
+	}
+
+	const PlotUnit &source = m_plotUnits[ manIndex ];
+	PlotUnit::Passenger passenger;
+	passenger.id = source.id;
+	passenger.thing = man->getTemplate();
+	passenger.cost = source.cost;
+	passenger.veterancy = source.veterancy;
+	passenger.veterancyPaid = source.veterancyPaid;
+	holdOnPlot( man );
+	const Int hostAfterErase = hostIndex - ( manIndex < hostIndex ? 1 : 0 );
+	m_plotUnits.erase( m_plotUnits.begin() + manIndex );
+	m_plotUnits[ hostAfterErase ].passengers.push_back( passenger );
+	DEBUG_LOG(( "DIRECTSTRIKE BOARD: frame %u player %d '%s' into '%s' at %d,%d\n", TheGameLogic->getFrame(),
+						player ? (Int)player->getPlayerIndex() : -1, passenger.thing->getName().str(), host->getTemplate()->getName().str(), args[ 1 ], args[ 2 ] ));
+	return TRUE;
+}
+
+//-------------------------------------------------------------------------------------------------
+/** (host grid, host column, host row, passenger, column, row): put a passenger back on the plot,
+	  keeping the purchase and rank already paid for him. */
+Bool DirectStrikeDirector::unload( Player *player, const Int *args, Int argCount )
+{
+	const Int index = argCount >= 6 && args[ 0 ] >= 0 && args[ 0 ] < DIRECTSTRIKE_GRIDS
+		? plotUnitAt( player, args[ 0 ], args[ 1 ], args[ 2 ] ) : -1;
+	Object *host = index >= 0 ? TheGameLogic->findObjectByID( m_plotUnits[ index ].id ) : NULL;
+	const Int passengerIndex = argCount >= 6 ? args[ 3 ] : -1;
+	PlotUnit::Passenger passenger;
+	passenger.id = INVALID_ID;
+	passenger.thing = NULL;
+	passenger.cost = passenger.veterancy = passenger.veterancyPaid = 0;
+	if( index >= 0 && passengerIndex >= 0 && passengerIndex < (Int)m_plotUnits[ index ].passengers.size() )
+		passenger = m_plotUnits[ index ].passengers[ passengerIndex ];
+	Object *man = passenger.id != INVALID_ID ? TheGameLogic->findObjectByID( passenger.id ) : NULL;
+	ContainModuleInterface *contain = host != NULL ? host->getContain() : NULL;
+	const char *refused = NULL;
+	if( host == NULL || man == NULL || passenger.thing == NULL )
+		refused = "no passenger there";
+	else if( contain == NULL || man->getContainedBy() == NULL || man->getContainedBy()->getContain() == NULL )
+		refused = "the passenger is not in this transport";
+	else if( !contain->isPassengerAllowedToFire( man->getID() ) )
+		refused = "its passengers cannot fire out";
+	else
+		refused = whyNotPlace( player, passenger.thing, args[ 4 ], args[ 5 ] );
+	if( refused != NULL )
+	{
+		DEBUG_LOG(( "DIRECTSTRIKE UNLOAD: frame %u player %d refused: %s\n", TheGameLogic->getFrame(),
+							player ? (Int)player->getPlayerIndex() : -1, refused ));
+		return FALSE;
+	}
+
+	const Int team = m_plotUnits[ index ].team;
+	const Int seat = m_plotUnits[ index ].seat;
+	const Bool sent = m_plotUnits[ index ].sent;
+	contain->removeFromContain( man );
+	m_plotUnits[ index ].passengers.erase( m_plotUnits[ index ].passengers.begin() + passengerIndex );
+	const Int size = sizeFor( passenger.thing );
+	TheAI->pathfinder()->removeObjectFromPathfindMap( man );
+	const Coord3D pos = slotCentre( team, seat, DIRECTSTRIKE_GRID_GROUND, args[ 4 ], args[ 5 ], size );
+	man->setPosition( &pos );
+	man->setOrientation( towardEnemy( team ) > 0.0f ? 0.0f : PI );
+	TheAI->pathfinder()->addObjectToPathfindMap( man );
+	holdOnPlot( man );
+
+	PlotUnit entry;
+	entry.id = man->getID();
+	entry.team = team;
+	entry.seat = seat;
+	entry.grid = DIRECTSTRIKE_GRID_GROUND;
+	entry.col = args[ 4 ];
+	entry.row = args[ 5 ];
+	entry.size = size;
+	entry.cost = passenger.cost;
+	entry.sent = sent;
+	entry.veterancy = passenger.veterancy;
+	entry.veterancyPaid = passenger.veterancyPaid;
+	entry.upgradesPaid = 0;
+	m_plotUnits.push_back( entry );
+	DEBUG_LOG(( "DIRECTSTRIKE UNLOAD: frame %u player %d '%s' from '%s' to %d,%d\n", TheGameLogic->getFrame(),
+						player ? (Int)player->getPlayerIndex() : -1, passenger.thing->getName().str(), host->getTemplate()->getName().str(), args[ 4 ], args[ 5 ] ));
 	return TRUE;
 }
 

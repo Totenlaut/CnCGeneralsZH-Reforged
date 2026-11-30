@@ -141,6 +141,8 @@ enum DirectStrikeOrderKind
 	DIRECTSTRIKE_ORDER_GARRISON = 7,						///< (grid, column, row, template id): buy an infantryman into the sender's plot unit covering that slot, one whose passengers fire out
 	DIRECTSTRIKE_ORDER_UNIT_UPGRADE = 8,				///< (grid, column, row, button slot): buy the object upgrade on that command set slot of the sender's plot unit covering that slot
 	DIRECTSTRIKE_ORDER_REVEAL = 9,							///< (x, y): a satellite scan of the world there for the sender's team, DIRECTSTRIKE_REVEAL_PRICE, once a DIRECTSTRIKE_REVEAL_COOLDOWN_SECONDS
+	DIRECTSTRIKE_ORDER_BOARD = 10,							///< (host grid, host column, host row, infantry column, infantry row): put the placed infantry into the host
+	DIRECTSTRIKE_ORDER_UNLOAD = 11,						///< (host grid, host column, host row, passenger, column, row): put a passenger on the plot
 };
 // DIRECTSTRIKE_ORDER_SELL takes a fourth integer too, a passenger's index (-1 or none for the unit and all it carries)
 
@@ -536,6 +538,8 @@ private:
 	Bool buyTier( Player *player, Int track, Int level );
 	Bool sellUnit( Player *player, Int grid, Int col, Int row, Int passenger );
 	Bool garrison( Player *player, const Int *args, Int argCount );
+	Bool board( Player *player, const Int *args, Int argCount );
+	Bool unload( Player *player, const Int *args, Int argCount );
 	Bool buyUnitUpgrade( Player *player, const Int *args, Int argCount );
 	void spawnCargo( Object *copy, const PlotUnit &u, Team *owner, UnsignedInt now );
 	Bool moveUnit( Player *player, Int grid, Int fromCol, Int fromRow, Int toCol, Int toRow );

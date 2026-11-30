@@ -81,6 +81,7 @@
 #include "GameClient/View.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/DirectStrikeDirector.h"
+#include "GameLogic/Module/ContainModule.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/TerrainLogic.h"
 #include "GameLogic/Module/BodyModule.h"
@@ -356,16 +357,20 @@ static UnicodeString seatTip( Int team, Int seat )
 	return text;
 }
 
-static void sendOrder( Int kind, Int a, Int b = -1, Int c = -1, Int d = -1, Int e = -1 )
+static void sendOrder( Int kind, Int a, Int b = -1, Int c = -1, Int d = -1, Int e = -1, Int f = -1 )
 {
 	GameMessage *msg = TheMessageStream->appendMessage( GameMessage::MSG_DIRECTSTRIKE_ORDER );
 	msg->appendIntegerArgument( kind );
-	const Int args[] = { a, b, c, d, e };
+	const Int args[] = { a, b, c, d, e, f };
 	// a sale or a rank takes a fourth integer only for a passenger
 	Int count = kind == DIRECTSTRIKE_ORDER_UPGRADE ? 1 : kind == DIRECTSTRIKE_ORDER_TIER || kind == DIRECTSTRIKE_ORDER_REVEAL ? 2 : kind == DIRECTSTRIKE_ORDER_MOVE ? 5 : 3;
 	if( kind == DIRECTSTRIKE_ORDER_GARRISON || kind == DIRECTSTRIKE_ORDER_UNIT_UPGRADE
 			|| ( ( kind == DIRECTSTRIKE_ORDER_SELL || kind == DIRECTSTRIKE_ORDER_VETERANCY ) && d >= 0 ) )
 		count = 4;
+	if( kind == DIRECTSTRIKE_ORDER_BOARD )
+		count = 5;
+	if( kind == DIRECTSTRIKE_ORDER_UNLOAD )
+		count = 6;
 	for( Int i = 0; i < count; ++i )
 		msg->appendIntegerArgument( args[ i ] );
 }
@@ -1888,7 +1893,7 @@ static Int clusterIndex( void )
 /// which unit the row stands over: the one under the pointer, or the last one while the pointer is in its row
 static void refreshCluster( const ICoord2D *mouse )
 {
-	if( s_armed != NULL || s_moving != INVALID_ID )
+	if( s_armed != NULL || s_moving != INVALID_ID || s_passengerOf != INVALID_ID )
 	{
 		s_clusterUnit = INVALID_ID;
 		return;
@@ -2278,7 +2283,12 @@ void DirectStrikeHud_preDraw( void )
 	const ICoord2D *mouse = mousePos();
 	refreshCluster( mouse );
 	Coord3D world;
-	const ThingTemplate *thing = s_armed != NULL ? s_armed : moving != NULL ? moving->getTemplate() : NULL;
+	const std::vector<DirectStrikeDirector::PlotUnit> &units = TheDirectStrikeDirector->getPlotUnits();
+	const ThingTemplate *passengerThing = NULL;
+	for( size_t i = 0; i < units.size(); ++i )
+		if( units[ i ].id == s_passengerOf && s_passenger >= 0 && s_passenger < (Int)units[ i ].passengers.size() )
+			passengerThing = units[ i ].passengers[ s_passenger ].thing;
+	const ThingTemplate *thing = s_armed != NULL ? s_armed : moving != NULL ? moving->getTemplate() : passengerThing;
 	if( thing != NULL && !overHud( mouse ) && TheTacticalView->screenToTerrain( mouse, &world ) )
 	{
 		Target &t = s_target;
@@ -2293,9 +2303,11 @@ void DirectStrikeHud_preDraw( void )
 		}
 	}
 
-	// an infantry card over one of the player's units that carries men goes in it, not onto a slot
+	// An infantry card or placed soldier over a firing-seat transport boards it instead of taking a slot.
 	s_garrisonIndex = -1;
-	if( s_armed != NULL && s_armed->isKindOf( KINDOF_INFANTRY ) && !overHud( mouse ) && TheTacticalView->screenToTerrain( mouse, &world ) )
+	const Bool movingInfantry = moving != NULL && moving->isKindOf( KINDOF_INFANTRY );
+	if( ( ( s_armed != NULL && s_armed->isKindOf( KINDOF_INFANTRY ) ) || movingInfantry )
+			&& !overHud( mouse ) && TheTacticalView->screenToTerrain( mouse, &world ) )
 	{
 		const Int index = plotUnitUnder( world );
 		Int used = 0, most = 0;
@@ -2304,7 +2316,12 @@ void DirectStrikeHud_preDraw( void )
 		if( most > 0 )
 		{
 			s_garrisonIndex = index;
-			s_garrisonRoom = used < most && localMoney() >= s_armed->calcCostToBuild( s_player );
+			const Object *host = TheGameLogic->findObjectByID( units[ index ].id );
+			const Bool compatible = !movingInfantry || ( host != NULL && host->getContain() != NULL
+				&& host->getContain()->isValidContainerFor( moving, TRUE )
+				&& host->getContain()->isPassengerAllowedToFire( moving->getID() ) );
+			s_garrisonRoom = used < most && compatible
+				&& ( movingInfantry || localMoney() >= s_armed->calcCostToBuild( s_player ) );
 			s_target.on = FALSE;
 		}
 	}
@@ -2640,8 +2657,24 @@ void DirectStrikeHud_release( const ICoord2D *mouse )
 	{
 		const std::vector<DirectStrikeDirector::PlotUnit> &units = TheDirectStrikeDirector->getPlotUnits();
 		for( size_t i = 0; i < units.size(); ++i )
-			if( units[ i ].id == s_passengerOf && inside( s_layout.barPlate, mouse ) )
+		{
+			if( units[ i ].id != s_passengerOf || s_passenger < 0 || s_passenger >= (Int)units[ i ].passengers.size() )
+				continue;
+			if( inside( s_layout.barPlate, mouse ) )
 				sendOrder( DIRECTSTRIKE_ORDER_SELL, units[ i ].grid, units[ i ].col, units[ i ].row, s_passenger );
+			else
+			{
+				Coord3D world;
+				Int col, row;
+				Bool onGrid;
+				const ThingTemplate *passenger = units[ i ].passengers[ s_passenger ].thing;
+				if( !overHud( mouse ) && TheTacticalView->screenToTerrain( mouse, &world )
+						&& slotUnder( world, DIRECTSTRIKE_GRID_GROUND, DirectStrikeDirector::sizeFor( passenger ), &col, &row, &onGrid )
+						&& onGrid && TheDirectStrikeDirector->whyNotPlace( s_player, passenger, col, row ) == NULL )
+					sendOrder( DIRECTSTRIKE_ORDER_UNLOAD, units[ i ].grid, units[ i ].col, units[ i ].row, s_passenger, col, row );
+			}
+			break;
+		}
 		s_passengerOf = INVALID_ID;
 		s_passenger = -1;
 		return;
@@ -2652,6 +2685,16 @@ void DirectStrikeHud_release( const ICoord2D *mouse )
 	const Object *obj = TheGameLogic->findObjectByID( s_moving );
 	if( obj == NULL )
 	{
+		s_moving = INVALID_ID;
+		return;
+	}
+
+	// A placed infantryman dropped on a firing-seat transport boards without being bought again.
+	if( s_garrisonIndex >= 0 && obj->isKindOf( KINDOF_INFANTRY ) )
+	{
+		const DirectStrikeDirector::PlotUnit &host = TheDirectStrikeDirector->getPlotUnits()[ s_garrisonIndex ];
+		if( s_garrisonRoom )
+			sendOrder( DIRECTSTRIKE_ORDER_BOARD, host.grid, host.col, host.row, s_moveCol, s_moveRow );
 		s_moving = INVALID_ID;
 		return;
 	}
